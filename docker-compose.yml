@@ -1,0 +1,78 @@
+version: "3.9"
+
+services:
+
+  order-db:
+    image: postgres:15-alpine
+    container_name: order-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: order_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - order-db-data:/var/lib/postgresql/data
+      - ./scripts/order_notify.sql:/docker-entrypoint-initdb.d/01_init.sql
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres -d order_db" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  payment-db:
+    image: postgres:15-alpine
+    container_name: payment-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: payment_db
+    ports:
+      - "5433:5432"
+    volumes:
+      - payment-db-data:/var/lib/postgresql/data
+      - ./scripts/payment_init.sql:/docker-entrypoint-initdb.d/01_init.sql
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres -d payment_db" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  payment-service:
+    build:
+      context: ./payment-service
+      dockerfile: Dockerfile
+    container_name: payment-service
+    environment:
+      - GRPC_PORT=9091
+      - DATABASE_URL=postgres://postgres:postgres@payment-db:5432/payment_db?sslmode=disable
+    ports:
+      - "9091:9091"
+    depends_on:
+      payment-db:
+        condition: service_healthy
+    restart: on-failure
+
+  order-service:
+    build:
+      context: ./order-service
+      dockerfile: Dockerfile
+    container_name: order-service
+    environment:
+      - HTTP_PORT=8080
+      - GRPC_PORT=9090
+      - DATABASE_URL=postgres://postgres:postgres@order-db:5432/order_db?sslmode=disable
+      - PAYMENT_SERVICE_ADDR=payment-service:9091
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+    depends_on:
+      order-db:
+        condition: service_healthy
+      payment-service:
+        condition: service_started
+    restart: on-failure
+
+volumes:
+  order-db-data:
+  payment-db-data:
