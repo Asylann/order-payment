@@ -1,18 +1,42 @@
 # Order Payment Microservices
 
-A two-service backend system built with Go, gRPC, Gin, and PostgreSQL following Clean Architecture and a Contract-First approach.
+A three-service backend system built with Go, gRPC, Gin, RabbitMQ, and PostgreSQL following Clean Architecture and a Contract-First approach.
 
 ---
 
-## Architecture
+## Architecture Overview
 
-The system consists of two independent microservices:
+```
+HTTP Client
+    |
+    | POST /orders (REST)
+    v
+Order Service (:8080 REST / :9090 gRPC)
+    |
+    | gRPC: ProcessPayment (synchronous)
+    v
+Payment Service (:9091 gRPC)
+    |-- Writes to payment_db
+    |
+    | Publishes JSON event to RabbitMQ (async, after DB commit)
+    v
+RabbitMQ (:5672)
+  exchange: payment.events (direct, durable)
+  queue:    payment.completed (durable)
+       |
+       | On failure x3
+       v
+  queue: payment.completed.dlq (Dead Letter Queue)
+    |
+    | Consumes with Manual ACK
+    v
+Notification Service
+    |-- Idempotency check -> notification_db (processed_messages)
+    |-- Logs: [Notification] Sent email to X for Order #Y. Amount: $Z
+    |-- d.Ack(false) ONLY after log succeeds
+```
 
-**Order Service** exposes a REST API on port 8080 and a gRPC streaming server on port 9090. It handles order lifecycle management and communicates with the Payment Service over gRPC to process payments when an order is created. Real-time order status updates are pushed to gRPC stream subscribers using PostgreSQL LISTEN/NOTIFY, with no polling.
-
-**Payment Service** exposes a gRPC server on port 9091. It processes payments and supports listing payments filtered by an amount range. All gRPC calls are wrapped by a logging interceptor that records the method name and execution duration.
-
-Each service has its own PostgreSQL database. There are no shared databases or shared Go modules between them.
+Each service has its own independent PostgreSQL database. No shared modules, no shared databases.
 
 ---
 
@@ -22,31 +46,82 @@ Each service has its own PostgreSQL database. There are no shared databases or s
 order_payment/
   docker-compose.yml
   scripts/
-    order_notify.sql       SQL init for order_db: table + NOTIFY trigger
-    payment_init.sql       SQL init for payment_db: table
+    order_notify.sql          order_db: orders table + NOTIFY trigger
+    payment_init.sql          payment_db: payments table
+    notification_init.sql     notification_db: processed_messages table
   order-service/
-    cmd/main.go            Entry point: starts HTTP and gRPC servers
-    pkg/db/postgres.go     pgx/v5 connection pool
+    cmd/main.go               Starts HTTP :8080 and gRPC :9090
+    pkg/db/postgres.go        pgx/v5 connection pool
     internal/order/
-      model/               Order entity and repository/usecase interfaces
-      repository/          pgx/v5 Postgres implementation + LISTEN/NOTIFY
-      usecase/             Business logic, calls Payment Service via gRPC
+      model/                  Order entity, interfaces
+      repository/             pgx/v5 + LISTEN/NOTIFY (no polling)
+      usecase/                Business logic, gRPC client to Payment Service
       delivery/
-        rest_handler.go    Gin HTTP handlers
-        grpc_handler.go    gRPC streaming handler
+        rest_handler.go       POST /orders, GET /orders/:id, PATCH cancel, GET /revenue
+        grpc_handler.go       SubscribeToOrderUpdates (server streaming)
     .env  go.mod  Dockerfile
   payment-service/
-    cmd/main.go            Entry point: starts gRPC server with interceptor
-    pkg/db/postgres.go     pgx/v5 connection pool
+    cmd/main.go               Starts gRPC :9091 with logging interceptor
+    pkg/db/postgres.go        pgx/v5 connection pool
     internal/payment/
-      model/               Payment entity and repository/usecase interfaces
-      repository/          pgx/v5 Postgres implementation
-      usecase/             Business logic with amount range validation
+      model/                  Payment entity, EventPublisher interface
+      repository/             pgx/v5 Postgres
+      usecase/                ProcessPayment + ListPayments (min<=max validation)
+      messaging/
+        rabbitmq_publisher.go Declares topology, publishes durable JSON events
       delivery/
-        grpc_handler.go    gRPC handlers for ProcessPayment and ListPayments
-        interceptor.go     Logging interceptor (method name + duration)
+        grpc_handler.go       ProcessPayment, ListPayments handlers
+        interceptor.go        Logging interceptor (method + duration)
+    .env  go.mod  Dockerfile
+  notification-service/
+    cmd/main.go               Wires layers, starts consumer, handles OS signals
+    pkg/db/postgres.go        pgx/v5 connection pool
+    internal/notification/
+      model/                  PaymentEvent struct, MessageRepository interface
+      repository/             IsProcessed + MarkProcessed (notification_db)
+      usecase/                Handle: idempotency -> log -> mark -> ACK
+      delivery/
+        consumer.go           AMQP consumer loop, manual ACK, 3-retry DLQ logic
     .env  go.mod  Dockerfile
 ```
+
+---
+
+## Event-Driven Flow (Assignment 3)
+
+### Idempotency Strategy
+
+Every payment has a unique UUID (`payment.ID`) that is used as `message_id` in the published event. The Notification Service stores every successfully processed `message_id` in a dedicated `processed_messages` table in its own database.
+
+Before processing any message, the consumer calls `IsProcessed(messageID)`. If the record exists, the message is acknowledged and skipped without printing the log. If not, the full processing runs, and `MarkProcessed(messageID)` is called with `ON CONFLICT DO NOTHING` to handle any race conditions.
+
+This means:
+- The same payment event can be delivered multiple times by RabbitMQ (at-least-once delivery).
+- The email log will be printed exactly once per payment.
+- The idempotency check survives service restarts because the store is PostgreSQL, not in-memory.
+
+### ACK Logic
+
+Manual acknowledgment is explicitly configured (`autoAck: false`). The ACK flow is:
+
+```
+1. Receive message from RabbitMQ
+2. JSON decode the payload
+3. Call usecase.Handle(ctx, event)
+   a. IsProcessed(messageID) check — if true: Ack, return
+   b. Check DLQ trigger condition
+   c. log.Printf("[Notification] Sent email to ...")   <-- this line must succeed
+   d. MarkProcessed(messageID)                          <-- only after log
+4. d.Ack(false)                                         <-- only after Handle returns nil
+```
+
+If `Handle` returns an error at any step, `d.Ack` is never called. RabbitMQ will redeliver the message. After 3 failures, `d.Nack(false, false)` routes the message to the Dead Letter Queue.
+
+### Dead Letter Queue (DLQ) — Bonus
+
+The main queue is configured with `x-dead-letter-exchange: payment.events.dlx`. After 3 failed attempts tracked via an in-memory counter (`sync.Map` keyed by `message_id`), the consumer calls `d.Nack(false, false)` (requeue=false), which routes the message to `payment.completed.dlq`.
+
+To trigger the DLQ during a demo, use `customer_email: fail@test.com`. The use case returns an error for this sentinel value every time.
 
 ---
 
@@ -66,6 +141,13 @@ PAYMENT_SERVICE_ADDR=payment-service:9091
 ```
 GRPC_PORT=9091
 DATABASE_URL=postgres://postgres:postgres@payment-db:5432/payment_db?sslmode=disable
+RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+```
+
+**notification-service/.env**
+```
+RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+DATABASE_URL=postgres://postgres:postgres@notification-db:5432/notification_db?sslmode=disable
 ```
 
 ---
@@ -77,7 +159,12 @@ cd order_payment
 docker compose up --build
 ```
 
-This starts two Postgres instances, the Payment Service, and the Order Service. The SQL init scripts run automatically on first startup to create tables and the NOTIFY trigger.
+This starts all databases, RabbitMQ, and all three services. SQL init scripts run automatically on first startup. To reset the databases completely:
+
+```bash
+docker compose down -v
+docker compose up --build
+```
 
 ---
 
@@ -85,14 +172,19 @@ This starts two Postgres instances, the Payment Service, and the Order Service. 
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | /orders | Create an order. Calls Payment Service internally via gRPC. |
+| POST | /orders | Create order. Calls Payment Service via gRPC. Triggers notification event. |
 | GET | /orders/:id | Get a single order by ID. |
 | PATCH | /orders/:id/cancel | Cancel an order. |
-| GET | /revenue?customer_id= | Get total paid amount and order count for a customer. |
+| GET | /revenue?customer_id= | Aggregated paid order total for a customer. |
 
 **POST /orders request body**
 ```json
-{ "customer_id": "c1", "amount": 15000, "currency": "USD" }
+{
+  "customer_id": "c1",
+  "customer_email": "alice@example.com",
+  "amount": 9999,
+  "currency": "USD"
+}
 ```
 
 **GET /revenue response**
@@ -100,7 +192,7 @@ This starts two Postgres instances, the Payment Service, and the Order Service. 
 { "customer_id": "c1", "total_amount": 40000, "orders_count": 2 }
 ```
 
-Amount values are in cents (integer).
+Amount values are always in cents (integer).
 
 ---
 
@@ -108,26 +200,33 @@ Amount values are in cents (integer).
 
 **Payment Service (port 9091)**
 
-`ProcessPayment` - processes a payment for a given order ID and amount.
+`ProcessPayment` — processes a payment, saves to DB, publishes a `PaymentCompletedEvent` to RabbitMQ.
 
-`ListPayments` - returns all payments, optionally filtered by amount range. Set `min_amount` or `max_amount` to 0 to skip that bound. If both are provided and `min_amount > max_amount`, the call returns a gRPC `InvalidArgument` error.
+`ListPayments` — returns payments filtered by optional amount range. `min_amount > max_amount` returns `codes.InvalidArgument`.
 
 **Order Service (port 9090)**
 
-`SubscribeToOrderUpdates` - server-side streaming RPC. The client sends an order ID and receives a stream of status update messages in real time. Updates are triggered by PostgreSQL NOTIFY, which fires on every INSERT or UPDATE to the orders table.
+`SubscribeToOrderUpdates` — server-side streaming. Subscribes to PostgreSQL LISTEN/NOTIFY on the `order_updates` channel. No polling. Updates arrive immediately on INSERT or UPDATE to the orders table.
 
 ---
 
-## Generated Protobuf Contract
+## RabbitMQ Topology
 
-Both services import `github.com/Asylann/ap2_generated` directly with no replace directives. The proto definitions are maintained in a separate repository (`ap2_protoc`) and the generated Go code is published automatically via GitHub Actions.
+| Component | Name | Type | Durable |
+|---|---|---|---|
+| Main exchange | `payment.events` | direct | yes |
+| DLX exchange | `payment.events.dlx` | direct | yes |
+| Main queue | `payment.completed` | — | yes |
+| Dead letter queue | `payment.completed.dlq` | — | yes |
+
+Management UI: `http://localhost:15672` (guest / guest)
 
 ---
 
 ## Error Codes
 
 | Situation | gRPC code | HTTP status |
-|-----------|-----------|-------------|
+|---|---|---|
 | Order not found | NotFound | 404 |
 | min_amount > max_amount | InvalidArgument | 400 |
 | Order already cancelled | FailedPrecondition | 409 |
@@ -137,35 +236,51 @@ Both services import `github.com/Asylann/ap2_generated` directly with no replace
 
 ## Testing
 
-Run the services with Docker Compose, then use curl for REST and grpcurl for gRPC calls.
-
 ```bash
-# Create order
-curl -s -X POST http://localhost:8080/orders \
+# Normal order — creates order, processes payment, triggers notification log
+curl -X POST http://localhost:8080/orders \
   -H "Content-Type: application/json" \
-  -d '{"customer_id":"c1","amount":15000,"currency":"USD"}' | jq .
+  -d '{"customer_id":"c1","customer_email":"alice@example.com","amount":9999,"currency":"USD"}'
 
 # Get order
-curl -s http://localhost:8080/orders/<id> | jq .
+curl http://localhost:8080/orders/<id>
 
 # Cancel order
-curl -s -X PATCH http://localhost:8080/orders/<id>/cancel | jq .
+curl -X PATCH http://localhost:8080/orders/<id>/cancel
 
 # Revenue
-curl -s "http://localhost:8080/revenue?customer_id=c1" | jq .
+curl "http://localhost:8080/revenue?customer_id=c1"
 
-# List payments with range filter
-grpcurl -plaintext \
-  -d '{"min_amount":5000,"max_amount":30000}' \
+# List payments with amount range
+grpcurl -plaintext -d '{"min_amount":5000,"max_amount":30000}' \
   localhost:9091 payment.PaymentService/ListPayments
 
-# Subscribe to order updates (streams until cancelled)
-grpcurl -plaintext \
-  -d '{"order_id":"<id>"}' \
+# Subscribe to order updates (server streaming)
+grpcurl -plaintext -d '{"order_id":"<id>"}' \
   localhost:9090 order.OrderService/SubscribeToOrderUpdates
+
+# DLQ demo — fails 3 times, message moves to payment.completed.dlq
+curl -X POST http://localhost:8080/orders \
+  -H "Content-Type: application/json" \
+  -d '{"customer_id":"c1","customer_email":"fail@test.com","amount":500,"currency":"USD"}'
+
+# Watch notification logs
+docker logs notification-service -f
 ```
 
-Payment Service logs interceptor output for every call:
+**Payment Service logs interceptor output for every gRPC call:**
 ```
 [gRPC] method=/payment.PaymentService/ProcessPayment duration=2.1ms error=<nil>
 ```
+
+**Notification Service expected output:**
+```
+[Notification] Sent email to alice@example.com for Order #<uuid>. Amount: $99.99
+[Consumer] Retry 1/3 for msg_id=...: DLQ simulation
+[Consumer] Retry 2/3 for msg_id=...: DLQ simulation
+[Consumer] Max retries (3) reached for msg_id=... — sending to DLQ
+```
+
+
+## Author: Usen Asylan
+### for the assignment3 of Advance programming 2

@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"log"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,32 +13,50 @@ import (
 )
 
 type paymentUseCase struct {
-	repo model.PaymentRepository
+	repo      model.PaymentRepository
+	publisher model.EventPublisher // may be nil in tests
 }
 
-// NewPaymentUseCase wires the use-case to its repository.
-func NewPaymentUseCase(repo model.PaymentRepository) model.PaymentUseCase {
-	return &paymentUseCase{repo: repo}
+// NewPaymentUseCase wires the use-case to its repository and optional publisher.
+func NewPaymentUseCase(repo model.PaymentRepository, publisher model.EventPublisher) model.PaymentUseCase {
+	return &paymentUseCase{repo: repo, publisher: publisher}
 }
 
-// ProcessPayment creates and persists a new payment record.
-func (uc *paymentUseCase) ProcessPayment(ctx context.Context, orderID string, amount int64, currency string) (*model.Payment, error) {
+// ProcessPayment creates and persists a new payment, then publishes the event.
+func (uc *paymentUseCase) ProcessPayment(ctx context.Context, orderID string, amount int64, currency, customerEmail string) (*model.Payment, error) {
 	p := &model.Payment{
-		ID:        uuid.New().String(),
-		OrderID:   orderID,
-		Amount:    amount,
-		Currency:  currency,
-		Status:    "success",
-		CreatedAt: time.Now().UTC(),
+		ID:            uuid.New().String(),
+		OrderID:       orderID,
+		Amount:        amount,
+		Currency:      currency,
+		CustomerEmail: customerEmail,
+		Status:        "success",
+		CreatedAt:     time.Now().UTC(),
 	}
+
 	if err := uc.repo.Save(ctx, p); err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to save payment: %v", err)
 	}
+
+	// Publish event after successful DB commit — fire-and-forget so gRPC never fails due to broker.
+	if uc.publisher != nil {
+		event := model.PaymentEvent{
+			MessageID:     p.ID, // payment UUID doubles as idempotency key
+			OrderID:       p.OrderID,
+			Amount:        p.Amount,
+			CustomerEmail: p.CustomerEmail,
+			Status:        p.Status,
+		}
+		if err := uc.publisher.PublishPaymentCompleted(ctx, event); err != nil {
+			log.Printf("[PaymentUseCase] WARNING: failed to publish event for %s: %v", p.ID, err)
+		}
+	}
+
 	return p, nil
 }
 
 // ListPayments returns payments filtered by amount range.
-// Validation: both min and max must satisfy min <= max.
+// Validation: min <= max when both are specified.
 func (uc *paymentUseCase) ListPayments(ctx context.Context, min, max int64) ([]*model.Payment, error) {
 	if min > 0 && max > 0 && min > max {
 		return nil, status.Error(codes.InvalidArgument, "min_amount must be less than or equal to max_amount")
