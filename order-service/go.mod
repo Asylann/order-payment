@@ -3,7 +3,7 @@ module github.com/Asylann/order-service
 go 1.24.1
 
 require (
-	github.com/Asylann/ap2_generated v0.0.0-20260421064757-448d14c3366a
+	github.com/Asylann/ap2_generated v0.0.0-20260502140233-139bc244a0e1
 	github.com/gin-gonic/gin v1.10.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.2

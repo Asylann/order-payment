@@ -20,8 +20,11 @@ func NewPaymentGRPCHandler(uc model.PaymentUseCase) *PaymentGRPCHandler {
 }
 
 // ProcessPayment handles the unary ProcessPayment RPC.
+// req.CustomerEmail is populated by the Order Service and forwarded here.
+// NOTE: requires ap2_generated to be regenerated after the proto push so
+//       that pb.PaymentRequest carries the customer_email field.
 func (h *PaymentGRPCHandler) ProcessPayment(ctx context.Context, req *pb.PaymentRequest) (*pb.PaymentResponse, error) {
-	payment, err := h.useCase.ProcessPayment(ctx, req.OrderId, req.Amount, req.Currency)
+	payment, err := h.useCase.ProcessPayment(ctx, req.OrderId, req.Amount, req.Currency, req.CustomerEmail)
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +41,6 @@ func (h *PaymentGRPCHandler) ListPayments(ctx context.Context, req *pb.ListPayme
 	if err != nil {
 		return nil, err
 	}
-
 	var pbPayments []*pb.PaymentResponse
 	for _, p := range payments {
 		pbPayments = append(pbPayments, &pb.PaymentResponse{
