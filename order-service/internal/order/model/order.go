@@ -30,6 +30,14 @@ type RevenueResult struct {
 	OrdersCount int64
 }
 
+// OrderCache defines the caching contract used by the use-case layer.
+// Implementations must not be imported directly; use this interface.
+type OrderCache interface {
+	Get(ctx context.Context, id string) (*Order, error)                // nil, nil = cache miss
+	Set(ctx context.Context, order *Order, ttl time.Duration) error
+	Del(ctx context.Context, id string) error
+}
+
 // OrderRepository defines the persistence contract.
 type OrderRepository interface {
 	Save(ctx context.Context, order *Order) error
