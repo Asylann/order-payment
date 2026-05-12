@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,14 +19,25 @@ import (
 type orderUseCase struct {
 	repo          model.OrderRepository
 	paymentClient pb.PaymentServiceClient
+	cache         model.OrderCache  // nil-safe; may be absent in tests
+	cacheTTL      time.Duration
 }
 
-func NewOrderUseCase(repo model.OrderRepository, paymentClient pb.PaymentServiceClient) model.OrderUseCase {
-	return &orderUseCase{repo: repo, paymentClient: paymentClient}
+func NewOrderUseCase(
+	repo model.OrderRepository,
+	paymentClient pb.PaymentServiceClient,
+	cache model.OrderCache,
+	cacheTTL time.Duration,
+) model.OrderUseCase {
+	return &orderUseCase{
+		repo:          repo,
+		paymentClient: paymentClient,
+		cache:         cache,
+		cacheTTL:      cacheTTL,
+	}
 }
 
-// CreateOrder saves the order then calls the Payment Service via gRPC, forwarding customer_email.
-// NOTE: pb.PaymentRequest.CustomerEmail requires ap2_generated to be regenerated after proto push.
+// CreateOrder saves the order, calls Payment Service via gRPC, then invalidates any stale cache.
 func (uc *orderUseCase) CreateOrder(ctx context.Context, customerID, customerEmail string, amount int64, currency string) (*model.Order, error) {
 	order := &model.Order{
 		ID:            uuid.New().String(),
@@ -45,7 +57,7 @@ func (uc *orderUseCase) CreateOrder(ctx context.Context, customerID, customerEma
 		OrderId:       order.ID,
 		Amount:        order.Amount,
 		Currency:      order.Currency,
-		CustomerEmail: customerEmail, // forwarded to Payment Service → published in event
+		CustomerEmail: customerEmail,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("payment service error: %w", err)
@@ -59,10 +71,24 @@ func (uc *orderUseCase) CreateOrder(ctx context.Context, customerID, customerEma
 		return nil, status.Errorf(codes.Internal, "failed to update order status: %v", err)
 	}
 	order.Status = newStatus
+
+	// Invalidate cache — order status has changed from "pending" to "paid".
+	uc.cacheDelete(ctx, order.ID)
+
 	return order, nil
 }
 
+// GetOrder implements the Cache-aside pattern:
+// 1. Check Redis → hit → return immediately.
+// 2. Miss → query Postgres → store in Redis with TTL → return.
 func (uc *orderUseCase) GetOrder(ctx context.Context, id string) (*model.Order, error) {
+	if uc.cache != nil {
+		if order, err := uc.cache.Get(ctx, id); err == nil && order != nil {
+			log.Printf("[Cache] HIT  order:%s", id)
+			return order, nil
+		}
+	}
+
 	order, err := uc.repo.FindByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -70,9 +96,19 @@ func (uc *orderUseCase) GetOrder(ctx context.Context, id string) (*model.Order, 
 		}
 		return nil, status.Errorf(codes.Internal, "get order: %v", err)
 	}
+
+	if uc.cache != nil {
+		if err := uc.cache.Set(ctx, order, uc.cacheTTL); err != nil {
+			log.Printf("[Cache] SET failed for order:%s: %v", id, err)
+		} else {
+			log.Printf("[Cache] MISS order:%s — cached for %s", id, uc.cacheTTL)
+		}
+	}
+
 	return order, nil
 }
 
+// CancelOrder cancels an order and immediately deletes the cache key.
 func (uc *orderUseCase) CancelOrder(ctx context.Context, id string) error {
 	order, err := uc.repo.FindByID(ctx, id)
 	if err != nil {
@@ -87,6 +123,9 @@ func (uc *orderUseCase) CancelOrder(ctx context.Context, id string) error {
 	if err := uc.repo.UpdateStatus(ctx, id, "cancelled"); err != nil {
 		return status.Errorf(codes.Internal, "cancel order: %v", err)
 	}
+
+	// Atomic invalidation — delete immediately after the DB update.
+	uc.cacheDelete(ctx, id)
 	return nil
 }
 
@@ -99,4 +138,16 @@ func (uc *orderUseCase) GetRevenueByCustomer(ctx context.Context, customerID str
 		return nil, status.Errorf(codes.Internal, "get revenue: %v", err)
 	}
 	return result, nil
+}
+
+// cacheDelete is nil-safe and logs on error without propagating it.
+func (uc *orderUseCase) cacheDelete(ctx context.Context, id string) {
+	if uc.cache == nil {
+		return
+	}
+	if err := uc.cache.Del(ctx, id); err != nil {
+		log.Printf("[Cache] DEL failed for order:%s: %v", id, err)
+	} else {
+		log.Printf("[Cache] DEL  order:%s — invalidated", id)
+	}
 }
